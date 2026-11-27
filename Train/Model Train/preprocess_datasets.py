@@ -1,11 +1,25 @@
-"""Validate and lightly normalize Crispr-SGRU CSV datasets.
+"""Unified preprocessing and verified data-hygiene cleaning for Crispr-SGRU CSV datasets.
 
-The output remains compatible with the existing loaders: three headerless
-columns containing sgRNA, off-target, and a binary label. Original files are
-never modified.
+Produces a single authoritative preprocessed version in Datasets/preprocessed/
+(three headerless columns: sgRNA, off-target, binary label 0/1, plus a JSON
+audit sidecar). Original raw files are never modified.
 
-Preserve duplicate observations. For a normalized (sgRNA, off-target) pair
-with both labels, keep every positive row and remove only its negative rows.
+Unified cleaning rules applied automatically:
+1. Normalize orientation (swap raw columns for I2 and CHANGE-seq), strip/uppercase,
+   and validate sequence symbols and 23/24 nt lengths.
+2. Preserve same-label duplicates (no deduplication).
+3. Label-conflict resolution (remove negative rows only; keep all positives):
+   - All datasets: remove exact aligned conflicts and ungapped-identical
+     (guide_protospacer, off_target) negative conflicts (I2: 3 exact + 20 ungapped;
+     I1: 500 ungapped).
+   - Genomically verified unique-locus bulge datasets (I2 only, 173/173 verified
+     unique count=1 on both GRCh37/hg19 and GRCh38/hg38): also remove 1-2 nt
+     5'-DNA-bulge (85) and 5'-RNA-bulge (65) Cas-OFFinder negative shadows.
+     (I1 5'-bulge candidates are audited in metadata without removal because its
+     (TG)_n repeat guide spans 7-1,417 distinct genomic loci.)
+4. Canonical negative on-target bug removal (all datasets):
+   - Remove label=0 rows that are exact mm=0, indel=0 canonical NGG on-targets
+     (II5: 5, II6: 22, I1: 9; 0 on the other five datasets).
 """
 
 import argparse
@@ -31,15 +45,44 @@ DATASET_PATHS = {
     "CHANGE-seq": ROOT / "Datasets" / "CHANGE-seq" / "CHANGE-seq.csv",
 }
 
-# Structural validation of the current repository files shows that these two
-# files store the guide in raw column 1 and the off-target in raw column 0.
+# Structural validation of the repository raw files shows that these two
+# datasets store the guide in raw column 1 and the off-target in raw column 0.
 SWAP_DATASETS = {"I2", "CHANGE-seq"}
+
+# Datasets whose 1-2 nt 5'-bulge negative shadows are 100% genomically verified
+# as unique single-locus (chr, strand, PAM) Cas-OFFinder shadows on hg19 & hg38.
+LOCUS_SUFFIX_DATASETS = {"I2"}
+
 ALLOWED_GUIDE_SYMBOLS = set("ACGTN_-")
 ALLOWED_OFFTARGET_SYMBOLS = set("ACGT_-")
 
 
 def normalize_sequence(value):
     return str(value).strip().upper()
+
+
+def ungapped_sequence(value):
+    return str(value).replace("-", "").replace("_", "")
+
+
+def guide_protospacer_ungapped(sgrna):
+    return ungapped_sequence(str(sgrna)[:-3])
+
+
+def is_canonical_negative_ontarget(row):
+    """Return True if a negative row is an exact mm=0 canonical NGG on-target."""
+    if row["label"] != 0:
+        return False
+    sg = row["sgrna"]
+    dna = row["offtarget"]
+    if len(sg) != len(dna) or len(sg) < 4:
+        return False
+    sg_proto, dna_proto = sg[:-3], dna[:-3]
+    if "_" in sg_proto or "_" in dna_proto:
+        return False
+    if sg_proto != dna_proto:
+        return False
+    return dna[-2:] == "GG" and dna[-3] in "ACGT"
 
 
 def sha256_file(path):
@@ -157,7 +200,7 @@ def inspect_duplicates(rows):
             same_label_duplicate_pairs += 1
             duplicate_rows += count - 1
 
-    report = {
+    return {
         "input_rows": len(rows),
         "output_rows": len(rows),
         "same_label_duplicate_pairs": same_label_duplicate_pairs,
@@ -168,7 +211,6 @@ def inspect_duplicates(rows):
         ),
         "conflicts": conflicts,
     }
-    return report
 
 
 def schema_stats(rows, guide_key="sgrna", offtarget_key="offtarget"):
@@ -243,24 +285,178 @@ def orientation_evidence(rows, selected_orientation):
     }
 
 
-def resolve_label_conflicts(rows, duplicate_report):
-    """Drop negative rows of mixed-label pairs; preserve duplicates and order."""
+def inspect_extended_conflicts(rows, exact_conflict_pairs):
+    """Detect ungapped-identical and 5'-end Cas-OFFinder bulge-shadow conflicts.
+
+    All comparisons stay within the same 20-nt ungapped sgRNA protospacer:
+    - ungapped_only: identical ungapped (guide_protospacer, off_target) pair
+      whose gap symbol position differs from a positive row.
+    - 5p_dna_bulge_shadow: negative ungapped DNA ends with a shorter positive
+      ungapped DNA (1-2 flanking 5' bases added for a DNA-bulge alignment).
+    - 5p_rna_bulge_shadow: positive ungapped DNA ends with a shorter negative
+      ungapped DNA (1-2 5' bases truncated for an RNA-bulge alignment).
+    """
+    pos_by_proto = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        if row["label"] == 1:
+            proto = guide_protospacer_ungapped(row["sgrna"])
+            udna = ungapped_sequence(row["offtarget"])
+            pos_by_proto[proto][udna].append(row["source_row_id"])
+
+    pos_suffix_index = defaultdict(dict)
+    for proto, dna_map in pos_by_proto.items():
+        for pdna in dna_map:
+            for shift in (1, 2):
+                if len(pdna) > shift:
+                    tail = pdna[shift:]
+                    pos_suffix_index[proto].setdefault(tail, pdna)
+
+    exact_neg_count = 0
+    extended_matches = {}
+    detected_counts = Counter()
+
+    for row in rows:
+        if row["label"] != 0:
+            continue
+        pair = (row["sgrna"], row["offtarget"])
+        if pair in exact_conflict_pairs:
+            exact_neg_count += 1
+            continue
+        proto = guide_protospacer_ungapped(row["sgrna"])
+        dna_map = pos_by_proto.get(proto)
+        if not dna_map:
+            continue
+        udna = ungapped_sequence(row["offtarget"])
+
+        if udna in dna_map:
+            category = "ungapped_only"
+            matched_pdna = udna
+        else:
+            matched_pdna = None
+            category = None
+            for shift in (1, 2):
+                if len(udna) > shift and udna[shift:] in dna_map:
+                    category = "5p_dna_bulge_shadow"
+                    matched_pdna = udna[shift:]
+                    break
+            if category is None:
+                pdna_hit = pos_suffix_index[proto].get(udna)
+                if pdna_hit is not None:
+                    category = "5p_rna_bulge_shadow"
+                    matched_pdna = pdna_hit
+
+        if category is not None:
+            detected_counts[category] += 1
+            extended_matches[row["source_row_id"]] = (
+                category,
+                proto,
+                matched_pdna,
+                dna_map[matched_pdna],
+            )
+
+    detected_breakdown = {
+        "exact": exact_neg_count,
+        "ungapped_only": detected_counts["ungapped_only"],
+        "5p_dna_bulge_shadow": detected_counts["5p_dna_bulge_shadow"],
+        "5p_rna_bulge_shadow": detected_counts["5p_rna_bulge_shadow"],
+    }
+    return extended_matches, detected_breakdown
+
+
+def resolve_label_conflicts(rows, duplicate_report, dataset):
+    """Apply the unified cleaning policy (preserve order and all positives)."""
     conflict_pairs = {
         tuple(item["pair"]) for item in duplicate_report["conflicts"]
     }
-    output = [
-        row for row in rows
-        if row["label"] == 1
-        or (row["sgrna"], row["offtarget"]) not in conflict_pairs
+    extended_matches, detected_breakdown = inspect_extended_conflicts(
+        rows, conflict_pairs
+    )
+
+    if dataset in LOCUS_SUFFIX_DATASETS:
+        conflict_mode = "locus-suffix"
+        active_extended_categories = {
+            "ungapped_only",
+            "5p_dna_bulge_shadow",
+            "5p_rna_bulge_shadow",
+        }
+        conflict_policy = "keep_positive_rows_locus_suffix_verified_unique"
+    else:
+        conflict_mode = "ungapped"
+        active_extended_categories = {"ungapped_only"}
+        conflict_policy = "keep_positive_rows_ungapped"
+
+    removed_breakdown = Counter()
+    grouped_extended = {}
+    detected_neg_ontarget_rows = 0
+    removed_neg_ontargets = []
+    output = []
+
+    for row in rows:
+        if row["label"] == 1:
+            output.append(row)
+            continue
+        pair = (row["sgrna"], row["offtarget"])
+        if pair in conflict_pairs:
+            removed_breakdown["exact"] += 1
+            continue
+        ext = extended_matches.get(row["source_row_id"])
+        if ext is not None and ext[0] in active_extended_categories:
+            category, proto, matched_pdna, pos_ids = ext
+            removed_breakdown[category] += 1
+            group_key = (category, proto, matched_pdna)
+            record = grouped_extended.get(group_key)
+            if record is None:
+                record = {
+                    "category": category,
+                    "guide_protospacer_ungapped": proto,
+                    "positive_offtarget_ungapped": matched_pdna,
+                    "positive_source_row_ids": list(pos_ids),
+                    "removed_negative_source_row_ids": [],
+                }
+                grouped_extended[group_key] = record
+            record["removed_negative_source_row_ids"].append(row["source_row_id"])
+            continue
+        if is_canonical_negative_ontarget(row):
+            detected_neg_ontarget_rows += 1
+            removed_neg_ontargets.append(
+                {
+                    "source_row_id": row["source_row_id"],
+                    "sgrna": row["sgrna"],
+                    "offtarget": row["offtarget"],
+                }
+            )
+            continue
+        output.append(row)
+
+    extended_conflicts = [
+        {**rec, "removed_negative_count": len(rec["removed_negative_source_row_ids"])}
+        for rec in grouped_extended.values()
     ]
+
+    conflict_rows_removed = sum(int(v) for v in removed_breakdown.values())
+    neg_ontarget_rows_removed = len(removed_neg_ontargets)
+    assert len(rows) - len(output) == conflict_rows_removed + neg_ontarget_rows_removed
+
     report = dict(duplicate_report)
     report["output_rows"] = len(output)
     report["duplicate_rows_removed"] = 0
-    report["conflict_rows_removed"] = len(rows) - len(output)
-    report["conflict_policy"] = "keep_positive_rows"
+    report["conflict_rows_removed"] = conflict_rows_removed
+    report["conflict_mode"] = conflict_mode
+    report["conflict_policy"] = conflict_policy
     report["duplicate_policy"] = "preserve_all"
     report["deduplication_applied"] = False
     report["conflict_resolution_applied"] = True
+    report["detected_conflict_breakdown"] = detected_breakdown
+    report["removed_conflict_breakdown"] = {
+        key: int(removed_breakdown[key])
+        for key in ("exact", "ungapped_only", "5p_dna_bulge_shadow", "5p_rna_bulge_shadow")
+    }
+    report["extended_conflict_group_count"] = len(extended_conflicts)
+    report["extended_conflicts"] = extended_conflicts
+    report["drop_neg_ontarget_applied"] = True
+    report["detected_neg_ontarget_rows"] = detected_neg_ontarget_rows
+    report["neg_ontarget_rows_removed"] = neg_ontarget_rows_removed
+    report["removed_neg_ontargets"] = removed_neg_ontargets
     return output, report
 
 
@@ -279,6 +475,7 @@ def write_dataset(
 
     metadata = {
         "dataset": dataset,
+        "preprocessing_version": "unified_v2_verified_hygiene",
         "source_file": str(source_path),
         "source_sha256": sha256_file(source_path),
         "output_file": str(output_csv),
@@ -295,7 +492,7 @@ def write_dataset(
             "padding": "deferred to Encoder_sgRNA_off (23 nt -> left-pad to 24)",
         },
         "rows_skipped": dict(skipped),
-        "source_row_id_policy": "output rows are reindexed by training loaders; source IDs are recorded only for label conflicts",
+        "source_row_id_policy": "output rows are reindexed by training loaders; source IDs are recorded only for label conflicts and removed negative on-targets",
         "input_sequence_lengths": dict(lengths),
         "schema_stats": schema_stats(rows),
         "orientation_evidence": orientation_evidence(rows, orientation),
@@ -305,7 +502,7 @@ def write_dataset(
     return output_csv, output_json
 
 
-def process_dataset(dataset, output_root, orientation):
+def process_dataset(dataset, output_root, orientation="manifest"):
     source = DATASET_PATHS[dataset]
     if not source.exists():
         raise FileNotFoundError(f"Dataset not found: {source}")
@@ -313,7 +510,7 @@ def process_dataset(dataset, output_root, orientation):
         source, dataset, orientation
     )
     duplicate_report = inspect_duplicates(rows)
-    cleaned, report = resolve_label_conflicts(rows, duplicate_report)
+    cleaned, report = resolve_label_conflicts(rows, duplicate_report, dataset=dataset)
 
     output_csv, output_json = write_dataset(
         dataset,
@@ -326,9 +523,12 @@ def process_dataset(dataset, output_root, orientation):
         source_path=source,
     )
     print(
-        f"[{dataset}] {len(rows)} valid rows -> {len(cleaned)} output rows; "
-        f"negative conflict rows removed={report['conflict_rows_removed']}; "
-        f"orientation={resolved_orientation}; output={output_csv}"
+        f"[{dataset}] {len(rows):,} valid rows -> {len(cleaned):,} output rows; "
+        f"conflict_mode={report['conflict_mode']}; "
+        f"conflicts_removed={report['conflict_rows_removed']} "
+        f"({report['removed_conflict_breakdown']}); "
+        f"neg_ontarget_removed={report['neg_ontarget_rows_removed']}/{report['detected_neg_ontarget_rows']}; "
+        f"output={output_csv}"
     )
     return output_csv, output_json
 
@@ -336,15 +536,16 @@ def process_dataset(dataset, output_root, orientation):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--dataset", choices=["all", *sorted(DATASET_PATHS)], default="all"
+        "--dataset", choices=["all", *sorted(DATASET_PATHS)], default="all",
+        help="Dataset to preprocess (default: all 8 datasets).",
     )
     parser.add_argument(
         "--output-root", type=Path, default=DEFAULT_OUTPUT,
-        help="Directory for normalized CSV files and JSON audits.",
+        help="Directory for unified preprocessed CSV files and JSON audits (default: Datasets/preprocessed).",
     )
     parser.add_argument(
         "--orientation", choices=["manifest", "raw", "swap"], default="manifest",
-        help="Use repository schema mapping, or force raw/swap column order.",
+        help="Use repository schema mapping (default), or force raw/swap column order.",
     )
     args = parser.parse_args()
 
@@ -352,11 +553,7 @@ def main():
     failures = []
     for dataset in datasets:
         try:
-            process_dataset(
-                dataset,
-                args.output_root,
-                args.orientation,
-            )
+            process_dataset(dataset, args.output_root, args.orientation)
         except Exception as exc:
             failures.append(f"{dataset}: {exc}")
             print(f"[FAIL] {failures[-1]}", file=sys.stderr)

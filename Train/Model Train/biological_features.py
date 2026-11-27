@@ -12,18 +12,27 @@ import numpy as np
 
 FEATURE_SET_NAME = "enhanced"
 
-
 class BiologicalFeatureExtractor:
     """Extract a fixed vector of mismatch, PAM, GC and indel features."""
 
     FEATURE_SETS = {"e3a", "e3b", "e3c", "enhanced", "unified"}
 
-    def __init__(self, feature_set: str = FEATURE_SET_NAME):
+    def __init__(
+        self, feature_set: str = FEATURE_SET_NAME, *,
+        indel_mode: str = "legacy", pam_mode: str = "first", include_gc: bool = True,
+    ):
         if feature_set not in self.FEATURE_SETS:
             raise ValueError(f"Unknown feature_set={feature_set!r}; use 'enhanced'")
         # Legacy names remain accepted for existing callers, but all resolve
         # to this single unified feature definition.
         self.feature_set = FEATURE_SET_NAME
+        if indel_mode not in {"legacy", "gap-base"}:
+            raise ValueError(f"Unknown indel mode: {indel_mode!r}")
+        if pam_mode not in {"first", "first-12", "full"}:
+            raise ValueError(f"Unknown PAM mode: {pam_mode!r}")
+        self.indel_mode = indel_mode
+        self.pam_mode = pam_mode
+        self.include_gc = include_gc
 
     @staticmethod
     def _clean(seq) -> str:
@@ -77,11 +86,15 @@ class BiologicalFeatureExtractor:
         ]
 
     def _pam_features(self, sgrna: str, offtarget: str) -> List[float]:
-        # Section 4.1 specifies NGG PAMs for all datasets, so only the variable
-        # N base is represented; the terminal GG bases carry no variation.
         source = offtarget if len(offtarget) >= 3 else sgrna
-        nt = source[-3] if len(source) >= 3 else "N"
-        return [float(nt == base) for base in "ACGT"]
+        triplet = source[-3:].rjust(3, "N")
+        first_base = [float(triplet[0] == base) for base in "ACGT"]
+        if self.pam_mode == "first":
+            return first_base
+        if self.pam_mode == "first-12":
+            # Match the full-triplet input shape without exposing bases two and three.
+            return first_base + [0.0] * 8
+        return [float(nt == base) for nt in triplet for base in "ACGT"]
 
     @staticmethod
     def _gc(seq: str, terminal_pam: bool = False) -> float:
@@ -105,6 +118,8 @@ class BiologicalFeatureExtractor:
         return [i for i, char in enumerate(seq) if char in "_-"]
 
     def _indel_features(self, sgrna: str, offtarget: str) -> List[float]:
+        if self.indel_mode == "gap-base":
+            return self._paired_indel_features(sgrna, offtarget)
         sg_gaps = self._gap_positions(sgrna)
         off_gaps = self._gap_positions(offtarget)
         all_gaps = sg_gaps + off_gaps
@@ -126,13 +141,35 @@ class BiologicalFeatureExtractor:
             float(nearest_distance) / max(float(max(len(sgrna), len(offtarget)) - 3), 1.0),
         ]
 
+    @staticmethod
+    def _paired_indel_features(sgrna: str, offtarget: str) -> List[float]:
+        # Scan from the PAM so implicit leading padding is never counted.
+        sgrna_proto, offtarget_proto = sgrna[:-3], offtarget[:-3]
+        width = max(len(sgrna_proto), len(offtarget_proto), 1)
+        sg_gaps = off_gaps = 0
+        nearest_distance = width
+        for distance, (sg, off) in enumerate(zip(reversed(sgrna_proto), reversed(offtarget_proto))):
+            if sg in "_-" and off in "ACGT":
+                sg_gaps += 1
+            elif off in "_-" and sg in "ACGT":
+                off_gaps += 1
+            else:
+                continue
+            nearest_distance = min(nearest_distance, distance)
+        gap_count = sg_gaps + off_gaps
+        return [
+            float(gap_count > 0), float(gap_count), float(sg_gaps),
+            float(off_gaps), float(nearest_distance < 6 and gap_count > 0),
+            nearest_distance / width,
+        ]
+
     def extract(self, sgrna: str, offtarget: str) -> np.ndarray:
         sgrna = self._clean(sgrna)
         offtarget = self._clean(offtarget)
         features = (
             self._mismatch_features(sgrna, offtarget)
             + self._pam_features(sgrna, offtarget)
-            + self._gc_features(sgrna, offtarget, terminal_pam=True)
+            + (self._gc_features(sgrna, offtarget, terminal_pam=True) if self.include_gc else [0.0] * 3)
             + self._indel_features(sgrna, offtarget)
         )
         return np.asarray(features, dtype=np.float32)
@@ -145,6 +182,8 @@ class BiologicalFeatureExtractor:
         ]
         names.extend(f"mm_mask_{i}" for i in range(21))
         names.extend(f"pam_variable_N_{base}" for base in "ACGT")
+        if self.pam_mode != "first":
+            names.extend(f"pam_base_{position}_{base}" for position in (2, 3) for base in "ACGT")
         names.extend(["gc_sgrna", "gc_offtarget", "gc_diff"])
         names.extend([
             "has_indel", "indel_count", "sgrna_indel_count",
@@ -157,8 +196,12 @@ class BiologicalFeatureExtractor:
         return len(self.get_feature_names())
 
 
-def extract_features_batch(data_tuples: list, feature_set: str = FEATURE_SET_NAME) -> np.ndarray:
-    extractor = BiologicalFeatureExtractor(feature_set=feature_set)
+def extract_features_batch(
+    data_tuples: list, feature_set: str = FEATURE_SET_NAME, *,
+    extractor: BiologicalFeatureExtractor = None,
+) -> np.ndarray:
+    if extractor is None:
+        extractor = BiologicalFeatureExtractor(feature_set=feature_set)
     features = np.asarray(
         [extractor.extract(row[0], row[1]) for row in data_tuples], dtype=np.float32
     )
